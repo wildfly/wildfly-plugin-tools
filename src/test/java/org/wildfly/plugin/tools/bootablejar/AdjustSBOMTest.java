@@ -373,17 +373,21 @@ class AdjustSBOMTest {
         List<Dependency> dependencies = updated.getDependencies();
         assertNotNull(dependencies);
 
-        // Bootable JAR dependency depends on Server and Deployment
+        // Bootable JAR dependency depends on Server, Deployment and all the components the server framework provides
         Dependency bootableJarDep = dependencies.stream()
                 .filter(d -> "pkg:maven/com.acme/server-bootable@1.0".equals(d.getRef()))
                 .findFirst()
                 .orElse(null);
         assertNotNull(bootableJarDep);
-        assertEquals(2, bootableJarDep.getDependencies().size());
+        assertEquals(4, bootableJarDep.getDependencies().size());
         assertTrue(bootableJarDep.getDependencies().stream()
                 .anyMatch(d -> "pkg:generic/wildfly@43.0.0.final".equals(d.getRef())));
         assertTrue(bootableJarDep.getDependencies().stream()
                 .anyMatch(d -> "pkg:maven/com.acme/my-app@1.0?type=war".equals(d.getRef())));
+        assertTrue(bootableJarDep.getDependencies().stream()
+                .anyMatch(d -> "pkg:maven/io.undertow/undertow-core@2.3.18.Final".equals(d.getRef())));
+        assertTrue(bootableJarDep.getDependencies().stream()
+                .anyMatch(d -> EXPECTED_BOOT_PURL.equals(d.getRef())));
 
         // Server framework provides undertow-core and wildfly-jar-boot, it doesn't depend on them
         Dependency serverDep = dependencies.stream()
@@ -409,6 +413,81 @@ class AdjustSBOMTest {
                 .orElse(null);
         assertNotNull(embeddedAppDep);
         assertTrue(embeddedAppDep.getDependencies() == null || embeddedAppDep.getDependencies().isEmpty());
+    }
+
+    @Test
+    void adjustSBOM_additionalFramework(@TempDir Path tmpDir) throws Exception {
+        final Path source = tmpDir.resolve("sbom.cdx.json");
+        final Path target = tmpDir.resolve("sbom-adjusted.cdx.json");
+        final String serverRef = "pkg:generic/wildfly@43.0.0.final";
+        final String undertowRef = "pkg:maven/io.undertow/undertow-core@2.3.18.Final";
+        final String frameworkRef = "pkg:generic/other-framework@1.0";
+        final String providedRef = "pkg:maven/com.acme/provided-lib@1.0";
+
+        Bom bom = createInitialBom();
+        Component provided = new Component();
+        provided.setType(Component.Type.LIBRARY);
+        provided.setBomRef(providedRef);
+        provided.setGroup("com.acme");
+        provided.setName("provided-lib");
+        provided.setVersion("1.0");
+        provided.setPurl(providedRef);
+        bom.addComponent(provided);
+        Component framework = new Component();
+        framework.setType(Component.Type.FRAMEWORK);
+        framework.setScope(Component.Scope.EXCLUDED);
+        framework.setBomRef(frameworkRef);
+        framework.setName("other-framework");
+        framework.setVersion("1.0");
+        framework.setPurl(frameworkRef);
+        bom.addComponent(framework);
+        // The server depends on everything, including what the other framework provides and the framework itself.
+        for (Dependency d : bom.getDependencies()) {
+            if (serverRef.equals(d.getRef())) {
+                d.addDependency(new Dependency(providedRef));
+                d.addDependency(new Dependency(frameworkRef));
+            }
+        }
+        Dependency frameworkDep = new Dependency(frameworkRef);
+        frameworkDep.addProvides(new org.cyclonedx.model.BomReference(providedRef));
+        bom.addDependency(frameworkDep);
+        BomWriter.writeJson(bom, source, true);
+
+        SBOMUpdater.adjustSBOM(source, target, bootArtifacts(tmpDir),
+                SBOMArtifact.generic("my-bootable", "1.0"), Collections.emptyMap(),
+                SBOMArtifact.generic("wildfly-maven-plugin", "6.2.0.Final"));
+
+        Bom updated = BomReader.readBom(target);
+        List<Dependency> dependencies = updated.getDependencies();
+
+        // The other framework is kept as is.
+        assertTrue(updated.getComponents().stream().anyMatch(
+                c -> frameworkRef.equals(c.getBomRef()) && c.getType() == Component.Type.FRAMEWORK));
+        Dependency otherDep = dependencies.stream().filter(d -> frameworkRef.equals(d.getRef())).findFirst().orElse(null);
+        assertNotNull(otherDep);
+        assertEquals(1, otherDep.getProvides().size());
+        assertEquals(providedRef, otherDep.getProvides().get(0).getRef());
+
+        // The Bootable JAR depends on the server, on the other framework and on all their components.
+        Dependency jarDep = dependencies.stream().filter(d -> "pkg:generic/my-bootable@1.0".equals(d.getRef()))
+                .findFirst().orElse(null);
+        assertNotNull(jarDep);
+        assertEquals(5, jarDep.getDependencies().size());
+        assertTrue(jarDep.getDependencies().stream().anyMatch(d -> serverRef.equals(d.getRef())));
+        assertTrue(jarDep.getDependencies().stream().anyMatch(d -> frameworkRef.equals(d.getRef())));
+        assertTrue(jarDep.getDependencies().stream().anyMatch(d -> providedRef.equals(d.getRef())));
+        assertTrue(jarDep.getDependencies().stream().anyMatch(d -> undertowRef.equals(d.getRef())));
+        assertTrue(jarDep.getDependencies().stream().anyMatch(d -> EXPECTED_BOOT_PURL.equals(d.getRef())));
+
+        // The server provides only what no other framework provides.
+        Dependency serverDep = dependencies.stream().filter(d -> serverRef.equals(d.getRef())).findFirst().orElse(null);
+        assertNotNull(serverDep);
+        assertTrue(serverDep.getDependencies() == null || serverDep.getDependencies().isEmpty());
+        assertEquals(2, serverDep.getProvides().size());
+        assertTrue(serverDep.getProvides().stream().anyMatch(d -> undertowRef.equals(d.getRef())));
+        assertTrue(serverDep.getProvides().stream().anyMatch(d -> EXPECTED_BOOT_PURL.equals(d.getRef())));
+        assertFalse(serverDep.getProvides().stream().anyMatch(d -> providedRef.equals(d.getRef())));
+        assertFalse(serverDep.getProvides().stream().anyMatch(d -> frameworkRef.equals(d.getRef())));
     }
 
     @Test
@@ -519,7 +598,7 @@ class AdjustSBOMTest {
                 .findFirst()
                 .orElse(null);
         assertNotNull(bootableJarDep);
-        assertEquals(3, bootableJarDep.getDependencies().size());
+        assertEquals(5, bootableJarDep.getDependencies().size());
         assertTrue(bootableJarDep.getDependencies().stream()
                 .anyMatch(d -> "pkg:maven/com.acme/app1@1.0?type=war".equals(d.getRef())));
         assertTrue(bootableJarDep.getDependencies().stream()

@@ -15,9 +15,12 @@ import java.nio.file.StandardCopyOption;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.util.Collections;
+import java.util.HashSet;
 import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Stream;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
@@ -135,10 +138,54 @@ class SBOMUpdater {
         }
     }
 
+    /**
+     * Finds the frameworks that a server SBOM contains and the artifacts each of them provides.
+     * <p>
+     * The server SBOM produced by the Galleon plugins describes the server as its main component. When some components
+     * are not owned by the server (e.g.: those of an expansion pack, or the components selected by the user), they are
+     * described as additional {@code framework} components that {@code provide} these artifacts. The main component
+     * still depends on all the components and on each of these frameworks.
+     * <p>
+     * When the server becomes a framework of the Bootable JAR SBOM, it must only provide the artifacts it owns, not the
+     * ones an additional framework provides. These frameworks are kept as is and the Bootable JAR depends on them.
+     * Knowing them allows to distinguish the two cases.
+     *
+     * @param bom the server SBOM, the server being its main component
+     *
+     * @return the additional frameworks, a framework that provides nothing has an empty set, never {@code null}
+     */
+    private static Map<String, Set<String>> providedByFrameworks(Bom bom) {
+        Map<String, Set<String>> frameworks = new LinkedHashMap<>();
+        if (bom.getComponents() == null) {
+            return frameworks;
+        }
+        for (Component c : bom.getComponents()) {
+            if (c.getType() == Component.Type.FRAMEWORK) {
+                frameworks.put(c.getBomRef(), new HashSet<>());
+            }
+        }
+        if (bom.getDependencies() != null) {
+            for (Dependency d : bom.getDependencies()) {
+                Set<String> provided = frameworks.get(d.getRef());
+                if (provided != null && d.getProvides() != null) {
+                    for (BomReference p : d.getProvides()) {
+                        provided.add(p.getRef());
+                    }
+                }
+            }
+        }
+        return frameworks;
+    }
+
     private static void updateBom(Bom bom, MavenArtifact artifact, SBOMArtifact bootableJar,
             Map<String, SBOMArtifact> deployments, SBOMArtifact toolArtifact) {
         String productRef = bom.getMetadata().getComponent().getBomRef();
         Dependency productDep = new Dependency(productRef);
+        // Additional frameworks (e.g.: expansion pack, user selected components) that the server SBOM already contains.
+        Map<String, Set<String>> otherFrameworks = bootableJar == null ? Collections.emptyMap() : providedByFrameworks(bom);
+        Set<String> providedByOtherFrameworks = new HashSet<>();
+        otherFrameworks.values().forEach(providedByOtherFrameworks::addAll);
+        Dependency bootableJarDependency = null;
 
         if (bootableJar != null) {
             Component toolComponent = buildComponent(toolArtifact, Component.Type.APPLICATION);
@@ -156,7 +203,7 @@ class SBOMUpdater {
 
             Component jarComponent = buildComponent(bootableJar, Component.Type.APPLICATION);
             bom.getMetadata().setComponent(jarComponent);
-            Dependency bootableJarDependency = new Dependency(jarComponent.getBomRef());
+            bootableJarDependency = new Dependency(jarComponent.getBomRef());
             bootableJarDependency.addDependency(productDep);
             bom.addDependency(bootableJarDependency);
 
@@ -181,8 +228,13 @@ class SBOMUpdater {
                 dep.addDependency(new Dependency(component.getBomRef()));
                 if (bootableJar != null) {
                     // The server becomes a framework component, it provides the artifacts rather than depending on them.
+                    // The Bootable JAR depends on everything the server depended on, as the server component did.
+                    // Other frameworks are kept, and the artifacts they provide are not provided by the server.
                     for (Dependency d : dep.getDependencies()) {
-                        dep.addProvides(new BomReference(d.getRef()));
+                        bootableJarDependency.addDependency(new Dependency(d.getRef()));
+                        if (!otherFrameworks.containsKey(d.getRef()) && !providedByOtherFrameworks.contains(d.getRef())) {
+                            dep.addProvides(new BomReference(d.getRef()));
+                        }
                     }
                     dep.setDependencies(Collections.emptyList());
                 }
